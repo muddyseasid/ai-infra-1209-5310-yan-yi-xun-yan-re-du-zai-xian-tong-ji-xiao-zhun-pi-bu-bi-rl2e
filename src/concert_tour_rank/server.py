@@ -26,6 +26,14 @@ TOUR_API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/cvr/score", "module": "ticket_cvr_scorer", "summary": "Score show signals with calibration and OOD gating"},
     {"method": "POST", "path": "/api/tour/rank", "module": "genre_window_mixer", "summary": "Execute full 7-module tour ranking and chronicle audit"},
     {"method": "GET", "path": "/api/chronicles", "module": "tour_rank_chronicle", "summary": "List recent persisted ranking chronicles"},
+    {"method": "POST", "path": "/api/calibration/observations", "module": "ticket_cvr_scorer", "summary": "Ingest realized-order calibration observations with gating"},
+    {"method": "POST", "path": "/api/calibration/publish", "module": "ticket_cvr_scorer", "summary": "Refit and publish shared or city-scoped calibration"},
+    {"method": "GET", "path": "/api/calibration/heads", "module": "ticket_cvr_scorer", "summary": "List active calibration scope heads"},
+    {"method": "GET", "path": "/api/calibration/decisions", "module": "ticket_cvr_scorer", "summary": "List shared-vs-independent arbitration decisions"},
+    {"method": "GET", "path": "/api/calibration/verify", "module": "ticket_cvr_scorer", "summary": "Verify a calibration version checksum"},
+    {"method": "POST", "path": "/api/calibration/retract", "module": "ticket_cvr_scorer", "summary": "Retroactively retract a withdrawn show's evidence"},
+    {"method": "POST", "path": "/api/venues/leaderboard", "module": "tour_rank_chronicle", "summary": "Build venue leaderboard under the pinned calibration version"},
+    {"method": "GET", "path": "/api/chronicles/verify", "module": "tour_rank_chronicle", "summary": "Recompute and verify a ranking chronicle checksum"},
 )
 
 
@@ -79,8 +87,17 @@ class TourRankRouter:
             fan = FanProfile.from_dict(body.get("fan_profile", {}))
             cands = tuple(ShowCandidateInput.from_dict(c) for c in body.get("candidates", []))
             signals = self.coordinator.signal_builder.build_for_session(fan, cands)
-            cvr = self.coordinator.cvr_scorer.score_shows(ShowCVRRequest(fan_id=fan.fan_id, signals=signals))
-            return HTTPStatus.OK, asdict(cvr)
+            # Pin the calibration snapshot resolved for the fan's home city for this request.
+            response, snapshot = self.coordinator.calibration_registry.score_request_by_city(
+                city=fan.home_city,
+                request=ShowCVRRequest(fan_id=fan.fan_id, signals=signals),
+                chunk_size=self.coordinator.streaming_chunk_size,
+            )
+            data = asdict(response)
+            data["calibration_version"] = snapshot.calibration_version
+            data["calibration_scope"] = snapshot.scope_type
+            data["calibration_checksum"] = snapshot.checksum
+            return HTTPStatus.OK, data
 
         if method == "POST" and path == "/api/tour/rank":
             if "fan_profile" not in body or "candidates" not in body:
@@ -90,11 +107,84 @@ class TourRankRouter:
                 candidates_raw=list(body["candidates"]),
                 request_ts=int(body.get("request_ts", 1775500000)),
                 total_slots_override=body.get("total_slots"),
+                calibration_version_override=body.get("calibration_version"),
             )
             return HTTPStatus.OK, res
 
         if method == "GET" and path == "/api/chronicles":
             return HTTPStatus.OK, {"chronicles": self.coordinator.chronicle.recent_chronicles(limit=20)}
+
+        if method == "GET" and path == "/api/chronicles/verify":
+            from urllib.parse import parse_qs
+
+            query = parse_qs(urlparse(raw_path).query)
+            chronicle_id = (query.get("chronicle_id") or [""])[0]
+            if not chronicle_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "MISSING_CHRONICLE_ID"}
+            return HTTPStatus.OK, self.coordinator.chronicle.verify_chronicle(chronicle_id)
+
+        if method == "POST" and path == "/api/calibration/observations":
+            records = body.get("observations", [])
+            if not isinstance(records, list):
+                return HTTPStatus.BAD_REQUEST, {"error": "OBSERVATIONS_ARRAY_REQUIRED"}
+            result = self.coordinator.calibration_registry.ingest_observations(records)
+            return HTTPStatus.OK, asdict(result)
+
+        if method == "POST" and path == "/api/calibration/retract":
+            show_id = body.get("show_id")
+            if not show_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "MISSING_SHOW_ID"}
+            return HTTPStatus.OK, self.coordinator.calibration_registry.retract_show(str(show_id))
+
+        if method == "POST" and path == "/api/calibration/publish":
+            scope = str(body.get("scope", "shared")).lower()
+            if scope == "shared":
+                result = self.coordinator.calibration_registry.publish_shared_refit()
+            elif scope == "city":
+                city = body.get("city")
+                if not city:
+                    return HTTPStatus.BAD_REQUEST, {"error": "MISSING_CITY"}
+                result = self.coordinator.calibration_registry.publish_city_refit(str(city))
+            else:
+                return HTTPStatus.BAD_REQUEST, {"error": "INVALID_SCOPE"}
+            code = HTTPStatus.OK if result.accepted else HTTPStatus.CONFLICT
+            return code, asdict(result)
+
+        if method == "GET" and path == "/api/calibration/heads":
+            return HTTPStatus.OK, {"heads": self.coordinator.calibration_registry.list_heads()}
+
+        if method == "GET" and path == "/api/calibration/decisions":
+            from urllib.parse import parse_qs
+
+            query = parse_qs(urlparse(raw_path).query)
+            city = (query.get("city") or [None])[0]
+            return HTTPStatus.OK, {
+                "decisions": self.coordinator.calibration_registry.list_decisions(city=city)
+            }
+
+        if method == "GET" and path == "/api/calibration/verify":
+            from urllib.parse import parse_qs
+
+            query = parse_qs(urlparse(raw_path).query)
+            raw_version = (query.get("version") or [""])[0]
+            if not raw_version.isdigit():
+                return HTTPStatus.BAD_REQUEST, {"error": "MISSING_VERSION"}
+            return HTTPStatus.OK, self.coordinator.calibration_registry.verify_version(int(raw_version))
+
+        if method == "POST" and path == "/api/venues/leaderboard":
+            if "fan_profile" not in body or "candidates" not in body:
+                return HTTPStatus.BAD_REQUEST, {"error": "MISSING_FAN_PROFILE_OR_CANDIDATES"}
+            rank_res = self.coordinator.rank_tour_feed(
+                fan_raw=dict(body["fan_profile"]),
+                candidates_raw=list(body["candidates"]),
+                request_ts=int(body.get("request_ts", 1775500000)),
+            )
+            return HTTPStatus.OK, {
+                "calibration_version": rank_res["calibration_version"],
+                "calibration_scope": rank_res["calibration_scope"],
+                "venue_leaderboard": rank_res["venue_leaderboard"],
+                "chronicle_id": rank_res["chronicle"]["chronicle_id"],
+            }
 
         return HTTPStatus.NOT_FOUND, {"error": f"ROUTE_NOT_FOUND:{method} {path}"}
 

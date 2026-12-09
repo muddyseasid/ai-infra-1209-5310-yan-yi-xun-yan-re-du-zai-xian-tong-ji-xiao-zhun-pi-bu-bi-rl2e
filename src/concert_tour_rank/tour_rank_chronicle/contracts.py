@@ -22,6 +22,9 @@ class ChronicleBuildRequest:
     window_size: int
     max_genre_in_window: int
     relaxed_slots_count: int
+    calibration_version: int = 0
+    calibration_scope: str = "POLICY_BASELINE"
+    calibration_checksum: str = ""
 
 
 @dataclass(frozen=True)
@@ -41,3 +44,6 @@ class ChronicleAuditRecord:
     ood_excluded_verified: bool
     checksum: str
     status: str
+    calibration_version: int = 0
+    calibration_scope: str = "POLICY_BASELINE"
+    calibration_checksum: str = ""

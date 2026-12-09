@@ -102,6 +102,56 @@ class TourStateDatabase:
                     payload_json TEXT NOT NULL,
                     created_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS calibration_observations (
+                    observation_id TEXT PRIMARY KEY,
+                    city TEXT NOT NULL,
+                    show_id TEXT NOT NULL,
+                    artist_id TEXT NOT NULL,
+                    genre TEXT NOT NULL,
+                    status_flag TEXT NOT NULL,
+                    raw_logit REAL NOT NULL,
+                    purchased INTEGER NOT NULL,
+                    feature_json TEXT NOT NULL,
+                    included INTEGER NOT NULL,
+                    exclusion_reason TEXT NOT NULL,
+                    ingested_ts INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_calib_obs_lookup
+                    ON calibration_observations (city, included, status_flag);
+
+                CREATE TABLE IF NOT EXISTS calibration_versions (
+                    calibration_version INTEGER PRIMARY KEY,
+                    scope_type TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    parent_version INTEGER NOT NULL,
+                    sample_count INTEGER NOT NULL,
+                    positive_count INTEGER NOT NULL,
+                    decision_reason TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    checksum TEXT NOT NULL,
+                    published_ts INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS calibration_head (
+                    scope_key TEXT PRIMARY KEY,
+                    calibration_version INTEGER NOT NULL,
+                    updated_ts INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS calibration_decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    city TEXT NOT NULL,
+                    calibration_version INTEGER NOT NULL,
+                    scope_type TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    shared_metrics_json TEXT NOT NULL,
+                    city_metrics_json TEXT NOT NULL,
+                    checksum TEXT NOT NULL,
+                    decided_ts INTEGER NOT NULL
+                );
                 """
             )
             conn.execute("BEGIN IMMEDIATE")
@@ -111,6 +161,13 @@ class TourStateDatabase:
                     INSERT OR IGNORE INTO quota_policy_head (
                         id, quota_version, total_slots, updated_at, weights_json, allocated_json
                     ) VALUES (1, 0, 0, ?, '{}', '{}')
+                    """,
+                    (int(time.time()),),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO calibration_head (scope_key, calibration_version, updated_ts)
+                    VALUES ('__SHARED__', 0, ?)
                     """,
                     (int(time.time()),),
                 )
@@ -317,3 +374,353 @@ class TourStateDatabase:
                 (max(1, int(limit)),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Calibration observations: valid shows feed refits; withdrawn / pad
+    # events are persisted but excluded and never alter local statistics.
+    # ------------------------------------------------------------------
+    def insert_calibration_observations(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """Persist calibration observations idempotently, returning include/exclude counters."""
+        included = 0
+        excluded = 0
+        now_ts = int(time.time())
+        with self._open_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for idx, row in enumerate(rows):
+                    obs_id = str(
+                        row.get("observation_id")
+                        or canonical_digest(
+                            {
+                                "city": row.get("city", ""),
+                                "show_id": row.get("show_id", ""),
+                                "idx": idx,
+                                "logit": row.get("raw_logit", 0.0),
+                            }
+                        )[:24]
+                    )
+                    is_included = 1 if row.get("included") else 0
+                    if is_included:
+                        included += 1
+                    else:
+                        excluded += 1
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO calibration_observations (
+                            observation_id, city, show_id, artist_id, genre, status_flag,
+                            raw_logit, purchased, feature_json, included, exclusion_reason, ingested_ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            obs_id,
+                            str(row["city"]).upper(),
+                            str(row["show_id"]),
+                            str(row.get("artist_id", "")),
+                            str(row.get("genre", "")).upper(),
+                            str(row.get("status_flag", "")).upper(),
+                            float(row.get("raw_logit", 0.0)),
+                            1 if row.get("purchased") else 0,
+                            json.dumps(list(row.get("features", ())), sort_keys=True),
+                            is_included,
+                            str(row.get("exclusion_reason", "")),
+                            int(row.get("ingested_ts", now_ts)),
+                        ),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {"included": included, "excluded": excluded}
+
+    def retract_show_observations(self, show_id: str) -> int:
+        """Mark every observation for a withdrawn show excluded so it cannot affect refits."""
+        with self._open_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE calibration_observations
+                    SET included = 0, exclusion_reason = 'SHOW_WITHDRAWN_RETROACTIVE'
+                    WHERE show_id = ? AND included = 1
+                    """,
+                    (str(show_id),),
+                )
+                affected = cur.rowcount
+                conn.execute("COMMIT")
+                return int(affected)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def fetch_calibration_observations(
+        self,
+        city: str | None = None,
+        included_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Fetch persisted calibration observations, optionally restricted to one city."""
+        sql = (
+            "SELECT observation_id, city, show_id, artist_id, genre, status_flag, raw_logit, "
+            "purchased, feature_json, included, exclusion_reason, ingested_ts "
+            "FROM calibration_observations WHERE 1=1"
+        )
+        params: list[Any] = []
+        if city is not None:
+            sql += " AND city = ?"
+            params.append(str(city).upper())
+        if included_only:
+            sql += " AND included = 1"
+        sql += " ORDER BY ingested_ts ASC, observation_id ASC"
+        with self._open_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["features"] = tuple(json.loads(item.pop("feature_json")))
+                out.append(item)
+            return out
+
+    # ------------------------------------------------------------------
+    # Immutable calibration versions, per-scope heads, and decision ledger.
+    # ------------------------------------------------------------------
+    def get_calibration_head(self, scope_key: str) -> dict[str, Any]:
+        """Read the active calibration version for a scope ('__SHARED__' or a city)."""
+        with self._open_conn() as conn:
+            row = conn.execute(
+                "SELECT scope_key, calibration_version, updated_ts FROM calibration_head WHERE scope_key = ?",
+                (str(scope_key),),
+            ).fetchone()
+            if row is None:
+                return {"scope_key": str(scope_key), "calibration_version": 0, "updated_ts": 0}
+            return dict(row)
+
+    def list_calibration_heads(self) -> list[dict[str, Any]]:
+        """List all active calibration scope heads."""
+        with self._open_conn() as conn:
+            rows = conn.execute(
+                "SELECT scope_key, calibration_version, updated_ts FROM calibration_head ORDER BY scope_key ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_calibration_version(self, version: int) -> dict[str, Any] | None:
+        """Fetch one immutable published calibration version record."""
+        with self._open_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT calibration_version, scope_type, city, parent_version, sample_count,
+                       positive_count, decision_reason, config_json, metrics_json, checksum, published_ts
+                FROM calibration_versions WHERE calibration_version = ?
+                """,
+                (int(version),),
+            ).fetchone()
+            if row is None:
+                return None
+            record = dict(row)
+            record["config"] = json.loads(record.pop("config_json"))
+            record["metrics"] = json.loads(record.pop("metrics_json"))
+            return record
+
+    def publish_calibration_version(
+        self,
+        scope_key: str,
+        scope_type: str,
+        city: str,
+        parent_version: int,
+        expected_head_version: int,
+        sample_count: int,
+        positive_count: int,
+        decision_reason: str,
+        config: dict[str, Any],
+        metrics: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        """Atomically allocate a globally monotonic version and advance one scope head."""
+        now_ts = int(time.time())
+        with self._open_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                head = conn.execute(
+                    "SELECT calibration_version FROM calibration_head WHERE scope_key = ?",
+                    (str(scope_key),),
+                ).fetchone()
+                current_head = int(head["calibration_version"]) if head else 0
+                if int(expected_head_version) != current_head:
+                    conn.execute("ROLLBACK")
+                    return (
+                        {
+                            "scope_key": str(scope_key),
+                            "expected_head_version": int(expected_head_version),
+                            "actual_head_version": current_head,
+                        },
+                        f"STALE_CALIBRATION_HEAD:expected={expected_head_version},actual={current_head}",
+                    )
+                last = conn.execute(
+                    "SELECT COALESCE(MAX(calibration_version), 0) AS v FROM calibration_versions"
+                ).fetchone()
+                next_version = int(last["v"]) + 1
+                config_json = json.dumps(config, sort_keys=True, ensure_ascii=False)
+                metrics_json = json.dumps(metrics, sort_keys=True, ensure_ascii=False)
+                checksum = canonical_digest(
+                    {
+                        "calibration_version": next_version,
+                        "scope_type": scope_type,
+                        "city": city,
+                        "parent_version": int(parent_version),
+                        "sample_count": int(sample_count),
+                        "positive_count": int(positive_count),
+                        "decision_reason": decision_reason,
+                        "config": config,
+                        "metrics": metrics,
+                    }
+                )
+                conn.execute(
+                    """
+                    INSERT INTO calibration_versions (
+                        calibration_version, scope_type, city, parent_version, sample_count,
+                        positive_count, decision_reason, config_json, metrics_json, checksum, published_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        next_version,
+                        str(scope_type),
+                        str(city).upper(),
+                        int(parent_version),
+                        int(sample_count),
+                        int(positive_count),
+                        str(decision_reason),
+                        config_json,
+                        metrics_json,
+                        checksum,
+                        now_ts,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO calibration_head (scope_key, calibration_version, updated_ts)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(scope_key) DO UPDATE SET
+                        calibration_version = excluded.calibration_version,
+                        updated_ts = excluded.updated_ts
+                    """,
+                    (str(scope_key), next_version, now_ts),
+                )
+                conn.execute("COMMIT")
+                record = {
+                    "calibration_version": next_version,
+                    "scope_key": str(scope_key),
+                    "scope_type": str(scope_type),
+                    "city": str(city).upper(),
+                    "parent_version": int(parent_version),
+                    "sample_count": int(sample_count),
+                    "positive_count": int(positive_count),
+                    "decision_reason": str(decision_reason),
+                    "config": config,
+                    "metrics": metrics,
+                    "checksum": checksum,
+                    "published_ts": now_ts,
+                }
+                return record, "PUBLISHED"
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def save_calibration_decision(
+        self,
+        city: str,
+        calibration_version: int,
+        scope_type: str,
+        reason_code: str,
+        shared_metrics: dict[str, Any],
+        city_metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist the shared-vs-independent arbitration decision with a signed checksum."""
+        now_ts = int(time.time())
+        payload = {
+            "city": str(city).upper(),
+            "calibration_version": int(calibration_version),
+            "scope_type": str(scope_type),
+            "reason_code": str(reason_code),
+            "shared_metrics": shared_metrics,
+            "city_metrics": city_metrics,
+        }
+        checksum = canonical_digest(payload)
+        decision_id = "CALD-" + checksum[:14]
+        with self._open_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO calibration_decisions (
+                        decision_id, city, calibration_version, scope_type, reason_code,
+                        shared_metrics_json, city_metrics_json, checksum, decided_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        decision_id,
+                        str(city).upper(),
+                        int(calibration_version),
+                        str(scope_type),
+                        str(reason_code),
+                        json.dumps(shared_metrics, sort_keys=True, ensure_ascii=False),
+                        json.dumps(city_metrics, sort_keys=True, ensure_ascii=False),
+                        checksum,
+                        now_ts,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {"decision_id": decision_id, "checksum": checksum, **payload, "decided_ts": now_ts}
+
+    def list_calibration_decisions(self, city: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """List calibration arbitration decisions, newest first, optionally filtered by city."""
+        sql = (
+            "SELECT decision_id, city, calibration_version, scope_type, reason_code, "
+            "shared_metrics_json, city_metrics_json, checksum, decided_ts "
+            "FROM calibration_decisions"
+        )
+        params: list[Any] = []
+        if city is not None:
+            sql += " WHERE city = ?"
+            params.append(str(city).upper())
+        sql += " ORDER BY decided_ts DESC, rowid DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._open_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["shared_metrics"] = json.loads(item.pop("shared_metrics_json"))
+                item["city_metrics"] = json.loads(item.pop("city_metrics_json"))
+                out.append(item)
+            return out
+
+    def verify_calibration_version_checksum(self, version: int) -> bool:
+        """Recompute and compare the checksum of a persisted calibration version."""
+        record = self.get_calibration_version(version)
+        if record is None:
+            return False
+        recomputed = canonical_digest(
+            {
+                "calibration_version": record["calibration_version"],
+                "scope_type": record["scope_type"],
+                "city": record["city"],
+                "parent_version": record["parent_version"],
+                "sample_count": record["sample_count"],
+                "positive_count": record["positive_count"],
+                "decision_reason": record["decision_reason"],
+                "config": record["config"],
+                "metrics": record["metrics"],
+            }
+        )
+        return recomputed == record["checksum"]
+
+    def fetch_chronicle_payload(self, chronicle_id: str) -> dict[str, Any] | None:
+        """Read and decode the full signed payload of one ranking chronicle."""
+        with self._open_conn() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM rank_chronicles WHERE chronicle_id = ?",
+                (str(chronicle_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            return json.loads(row["payload_json"])

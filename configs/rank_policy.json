@@ -45,5 +45,12 @@
     "genre_penalty_gamma": 0.10,
     "propensity_eta": 0.80,
     "propensity_floor": 0.06
+  },
+  "calibration": {
+    "independent_min_samples": 120,
+    "independent_min_positives": 18,
+    "min_ece_relative_gain": 0.10,
+    "centroid_shrink_target": 120,
+    "streaming_chunk_size": 256
   }
 }

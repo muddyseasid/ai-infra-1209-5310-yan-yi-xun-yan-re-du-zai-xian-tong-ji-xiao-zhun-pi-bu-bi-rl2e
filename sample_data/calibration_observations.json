@@ -1,0 +1,13 @@
+{
+  "scenario": "new_city_calibration_observations",
+  "description": "Realized order outcomes (raw logit + purchase label) for a newly opened tour city. Includes valid evidence, withdrawn shows, and padding slots that must be excluded.",
+  "observations": [
+    {"city": "CHENGDU", "show_id": "CD-SHOW-001", "artist_id": "ART-SUNSET", "genre": "INDIE_ROCK", "status_flag": "ACTIVE", "raw_logit": 1.8, "purchased": true, "features": [0.6, 0.82, 1.0, 0.85, 0.62]},
+    {"city": "CHENGDU", "show_id": "CD-SHOW-002", "artist_id": "ART-NEON", "genre": "INDIE_ROCK", "status_flag": "ACTIVE", "raw_logit": 1.2, "purchased": true, "features": [0.7, 0.80, 1.0, 0.70, 0.58]},
+    {"city": "CHENGDU", "show_id": "CD-SHOW-003", "artist_id": "ART-MILES", "genre": "JAZZ_FUSION", "status_flag": "ACTIVE", "raw_logit": 0.6, "purchased": false, "features": [0.1, 0.66, 1.0, 0.55, 0.70]},
+    {"city": "CHENGDU", "show_id": "CD-SHOW-004", "artist_id": "ART-LIN", "genre": "MANDOPOP", "status_flag": "SOLD_OUT", "raw_logit": 2.1, "purchased": true, "features": [1.1, 0.74, 1.0, 0.92, 0.48]},
+    {"city": "CHENGDU", "show_id": "CD-SHOW-005", "artist_id": "ART-ECHO", "genre": "ELECTRONIC", "status_flag": "POSTPONED", "raw_logit": -0.4, "purchased": false, "features": [0.3, 0.55, 1.0, 0.40, 0.66]},
+    {"city": "CHENGDU", "show_id": "CD-SHOW-WITHDRAWN", "artist_id": "ART-GONE", "genre": "MANDOPOP", "status_flag": "WITHDRAWN", "raw_logit": 3.5, "purchased": true, "features": [2.8, 0.95, 1.0, 0.99, 0.30]},
+    {"city": "CHENGDU", "show_id": "CD-PAD-SLOT", "artist_id": "__PAD_ARTIST__", "genre": "UNKNOWN_GENRE", "status_flag": "PAD", "raw_logit": 0.0, "purchased": false, "features": [0.0, 0.0, 0.0, 0.0, 0.0]}
+  ]
+}

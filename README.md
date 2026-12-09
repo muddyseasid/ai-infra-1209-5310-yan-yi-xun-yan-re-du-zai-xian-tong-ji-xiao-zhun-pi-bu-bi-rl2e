@@ -8,13 +8,13 @@
 
 - `src/concert_tour_rank/core/tour_state_db.py`：SQLite WAL 状态存储，维护场馆配额乐观锁版本、乐迷曝光世代与重排编年史台账。
 - `src/concert_tour_rank/show_signal_builder/`：基于静态参考统计量的场次特征构造，保障 `batch=1` 与混合填充批推理逐位一致。
-- `src/concert_tour_rank/ticket_cvr_scorer/`：温度缩放校准 pCVR、欧氏质心距离 OOD 拒识及空正样本保护的 ECE/PR-AUC 评测。
+- `src/concert_tour_rank/ticket_cvr_scorer/`：温度缩放校准 pCVR、欧氏质心距离 OOD 拒识、空正样本保护的 ECE/PR-AUC 评测；`calibration_registry.py` 提供版本化跨城/城市校准、观察闸门、实单重拟合与系统仲裁，`service.py` 支持分块流式打分。
 - `src/concert_tour_rank/venue_quota_arbiter/`：汉密尔顿最大余额法整数槽位分配与乐观锁提交。
 - `src/concert_tour_rank/fan_fatigue_tracker/`：滑动时间窗指数衰减疲劳惩罚与 IPS 曝光位置纠偏。
 - `src/concert_tour_rank/onsale_urgency_curve/`：有界开票倒计时提权曲线与顺序无关的多规则优先级仲裁。
 - `src/concert_tour_rank/genre_window_mixer/`：兼顾场馆层级配额与滑动窗曲风/艺人打散的约束重排。
-- `src/concert_tour_rank/tour_rank_chronicle/`：核验配额守恒、曲风窗密度与 OOD 零泄漏并落盘签名凭证。
-- `src/concert_tour_rank/cli.py`：CLI 子命令（`demo` / `degraded` / `rank` / `quota-commit`）。
+- `src/concert_tour_rank/tour_rank_chronicle/`：核验配额守恒、曲风窗密度与 OOD 零泄漏并落盘签名凭证；`venue_leaderboard.py` 在同一校准口径下聚合场馆榜单。
+- `src/concert_tour_rank/cli.py`：CLI 子命令（`demo` / `degraded` / `rank` / `quota-commit` / `bench` / `fuzz` / `fault-replay` / `calib-observe` / `calib-publish` / `calib-verify`）。
 - `src/concert_tour_rank/server.py`：标准库 `ThreadingHTTPServer` JSON API 服务。
 
 ## 快速运行
@@ -28,6 +28,17 @@ PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_demo.db demo
 
 # 运行退化边界演示（OOD 异常场次拒识、全负样本评测、陈旧配额冲突）
 PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_deg.db degraded
+
+# 高峰批推理流式延迟/峰值内存基准、乱序切批不变性模糊、撤场/填充/陈旧头故障回放
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_bench.db bench --shows 4096 --chunk-size 256
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_bench.db fuzz --rounds 200
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_bench.db fault-replay
+
+# 实单观察入库（撤场/填充自动排除）→ 跨城共用重拟合 → 城市独立仲裁 → 版本校验
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_cal.db calib-observe --input sample_data/calibration_observations.json
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_cal.db calib-publish --scope shared
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_cal.db calib-publish --scope city --city CHENGDU
+PYTHONPATH=src python3 -m concert_tour_rank.cli --db /tmp/tour_cal.db calib-verify --version 1
 
 # 容器化启动（映射宿主机 18410 端口）
 docker compose up --build -d
